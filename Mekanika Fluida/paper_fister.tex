@@ -1,0 +1,272 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{float}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage[colorlinks=true,linkcolor=blue!60!black,citecolor=blue!60!black,urlcolor=blue!60!black]{hyperref}
+
+\renewcommand{\abstractname}{Abstrak}
+\renewcommand{\refname}{Daftar Pustaka}
+\renewcommand{\figurename}{Gambar}
+\renewcommand{\tablename}{Tabel}
+
+\definecolor{codebg}{rgb}{0.96,0.97,0.98}
+\definecolor{codegreen}{rgb}{0.10,0.45,0.15}
+\definecolor{codegray}{rgb}{0.45,0.45,0.45}
+\definecolor{codeblue}{rgb}{0.10,0.25,0.65}
+
+\lstset{
+  backgroundcolor=\color{codebg},
+  basicstyle=\ttfamily\footnotesize,
+  breaklines=true,
+  captionpos=b,
+  commentstyle=\color{codegreen}\itshape,
+  keywordstyle=\color{codeblue}\bfseries,
+  numberstyle=\tiny\color{codegray},
+  numbers=left,
+  numbersep=6pt,
+  frame=single,
+  rulecolor=\color{black!20},
+  showstringspaces=false,
+  tabsize=2
+}
+
+\title{\textbf{Analisis Pengaruh Penyempitan Diameter Pipa terhadap Karakteristik Debit dan Tekanan Aliran Fluida Berbasis Simulasi Arduino dan Python}}
+
+\author{
+  \textbf{Muhammad Kevin Renzovero Al Imana} (NRP: 2042261030)$^{1}$ \\
+  \textbf{Azzam Hakeem Faadhil Kusuma} (NRP: 2042261071)$^{1}$ \\[6pt]
+  {\small $^{1}$Program Studi Teknologi Rekayasa Instrumentasi, Mata Kuliah Fisika Terapan (FISTER)} \\
+  {\small Institut Teknologi Sepuluh Nopember, Indonesia}
+}
+
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Penyempitan diameter pipa mengubah distribusi kecepatan dan tekanan fluida sekaligus meningkatkan kehilangan energi hidraulik. Penelitian ini mengkaji pengaruh variasi rasio penyempitan diameter ($\beta = D_2/D_1$) terhadap karakteristik debit ($Q$), kecepatan ($v_2$), tekanan statis ($P_1, P_2$), beda tekanan ($\Delta P = P_1 - P_2$), dan kehilangan tekanan total ($h_L$) menggunakan pendekatan komputasi terpadu berbasis Python, model sensor virtual Arduino Uno, serta visualisasi Gnuplot. Pipa hulu berdiameter tetap $D_1 = 25,40\text{ mm}$ divariasikan dengan lima diameter penyempitan $D_2 \in \{25,40;\, 19,00;\, 12,70;\, 9,50;\, 6,35\}\text{ mm}$ ($\beta = 1,000$ hingga $0,250$) sepanjang $L_2 = 0,10\text{ m}$ dalam sistem pompa sirkulasi tertutup. Pengambilan data dilakukan melalui simulasi numerik aliran viscous (Darcy-Weisbach dengan faktor gesek Haaland serta rugi minor kontraksi dan ekspansi Borda-Carnot) yang digabungkan dengan emulasi respons sensor virtual Arduino (kuantisasi pulsa sensor aliran YF-S201 dan kuantisasi ADC 10-bit pada dua transduser tekanan). Hasil simulasi menunjukkan bahwa pengecilan $\beta$ dari $1,000$ ke $0,250$ menurunkan debit aliran sebesar $55,4\%$ (dari $28,202\text{ L/menit}$ menjadi $12,576\text{ L/menit}$), meningkatkan kecepatan pada penyempitan dari $0,928\text{ m/s}$ menjadi $6,618\text{ m/s}$, serta menaikkan beda tekanan $\Delta P$ dari $0,020\text{ kPa}$ menjadi $34,074\text{ kPa}$. Selisih antara prediksi Bernoulli ideal ($\Delta P_{\text{ideal}} = 21,749\text{ kPa}$) dan model viscous ($\Delta P_{\text{sim}} = 34,074\text{ kPa}$) pada $\beta = 0,250$ mencapai $56,7\%$ akibat dominasi kehilangan head minor dan gesekan dinding pada rezim turbulen ($Re_2 \in [26\,394;\, 54\,821]$). Pembacaan sensor virtual Arduino mereproduksi kurva model dengan ketidakpastian baku gabungan berkisar $\pm 0,151\text{--}0,343\text{ L/menit}$ untuk debit dan $\pm 0,431\text{ kPa}$ untuk beda tekanan.
+\end{abstract}
+
+\section{Pendahuluan}
+
+\subsection{Latar Belakang Studi Kasus}
+Aliran fluida melalui saluran tertutup dengan perubahan luas penampang merupakan salah satu kasus paling mendasar dalam mekanika fluida teknik, seperti pada sistem distribusi air, penukar kalor, katup pengatur aliran, dan alat ukur laju aliran tipe \textit{Venturi} maupun \textit{orifice}~\cite{munson2013,cengel2018}. Ketika fluida tak-termampatkan mengalir memasuki segmen pipa yang lebih sempit ($D_2 < D_1$), hukum kontinuitas menuntut terjadinya percepatan aliran sehingga energi kinetik meningkat dan tekanan statis lokal menurun~\cite{white2016}.
+
+Namun pada fluida nyata yang bersifat viskos, penyempitan mendadak disertai pemulihan diameter menimbulkan efek \textit{vena contracta}, pusaran separasi, dan disipasi energi permanen (\textit{head loss})~\cite{fox2011,idelchik1994}. Dalam instalasi yang digerakkan oleh pompa sentrifugal, bertambahnya kehilangan head mengakibatkan bergesernya titik kerja pompa sehingga debit total sistem ikut menurun. Oleh karena itu, kajian ini memadukan persamaan analitik mekanika fluida, pemodelan numerik Python, perancangan dan emulasi sensor mikrokontroler Arduino~\cite{banzi2014}, serta visualisasi grafik Gnuplot dalam satu alur komputasi reproduksibel.
+
+\subsection{Rumusan Masalah dan Tujuan Penelitian}
+Rumusan masalah dalam penelitian ini meliputi: (1) bagaimana pengaruh rasio penyempitan diameter pipa ($\beta = D_2/D_1$) terhadap debit ($Q$) dan kecepatan aliran ($v_2$) pada sistem pompa--pipa; (2) bagaimana respons tekanan statis ($P_1, P_2$), beda tekanan ($\Delta P$), dan kehilangan tekanan total ($h_L$) terhadap perubahan $\beta$; serta (3) bagaimana perbandingan antara teori Bernoulli ideal, simulasi numerik viscous Python, dan simulasi pembacaan sensor Arduino virtual beserta ketidakpastiannya. Tujuan penelitian ini adalah merumuskan model fisika terpadu, membangun skrip simulasi tunggal berbasis Python--Gnuplot--LaTeX, dan menganalisis pengaruh penyempitan diameter pipa secara kuantitatif.
+
+\section{Dasar Teori}
+
+\subsection{Persamaan Kontinuitas dan Bernoulli}
+Untuk aliran tunak satu dimensi fluida tak-termampatkan ($\rho = \text{konstan}$), laju aliran volumetrik atau debit $Q$ memenuhi persamaan kontinuitas~\cite{munson2013}:
+\begin{equation}
+  Q = A_1 v_1 = A_2 v_2, \qquad v_2 = v_1 \left(\frac{D_1}{D_2}\right)^2 = \frac{v_1}{\beta^2}
+  \label{eq:kontinuitas}
+\end{equation}
+dengan $A_i = \frac{\pi}{4} D_i^2$ dan $\beta = D_2 / D_1$. Pada kondisi ideal tanpa gesekan dan elevasi horizontal ($z_1 = z_2$), persamaan Bernoulli memberikan beda tekanan teoretis ideal:
+\begin{equation}
+  \Delta P_{\text{ideal}} = P_1 - P_2 = \frac{1}{2}\rho \left(v_2^2 - v_1^2\right) = \frac{1}{2}\rho v_2^2 \left(1 - \beta^4\right)
+  \label{eq:bernoulli_ideal}
+\end{equation}
+
+Pada fluida nyata, disipasi viskos antara penampang $1$ dan $2$ diperhitungkan melalui kehilangan head $h_{L,1\rightarrow 2}$~\cite{cengel2018}:
+\begin{equation}
+  \frac{P_1}{\rho g} + \frac{v_1^2}{2g} = \frac{P_2}{\rho g} + \frac{v_2^2}{2g} + h_{L,1\rightarrow 2}
+  \label{eq:bernoulli_nyata}
+\end{equation}
+
+\subsection{Bilangan Reynolds, Kehilangan Tekanan, dan Titik Kerja Pompa}
+Rezim aliran dikarakterisasi oleh bilangan Reynolds $Re = \rho v D / \mu$ (laminar $Re < 2300$, transisi $2300 \le Re \le 4000$, turbulen $Re > 4000$)~\cite{fox2011}. Kehilangan tekanan total meliputi rugi gesekan mayor Darcy-Weisbach dan rugi minor kontraksi/ekspansi mendadak~\cite{white2016,idelchik1994}:
+\begin{equation}
+  h_L = \sum_i f_i \frac{L_i}{D_i}\frac{v_i^2}{2g} + K_{Lc}\frac{v_2^2}{2g} + K_{Le}\frac{v_2^2}{2g}
+  \label{eq:headloss}
+\end{equation}
+dengan faktor gesek turbulen Haaland ($\varepsilon_{\text{PVC}} = 1,5\times 10^{-6}\text{ m}$), koefisien kontraksi mendadak $K_{Lc} = 0,42(1 - \beta^2)$, dan koefisien ekspansi Borda-Carnot $K_{Le} = (1 - \beta^2)^2$:
+\begin{equation}
+  \frac{1}{\sqrt{f}} = -1,8 \log_{10}\left[\left(\frac{\varepsilon / D}{3,7}\right)^{1,11} + \frac{6,9}{Re}\right]
+  \label{eq:haaland}
+\end{equation}
+Debit operasi $Q$ diperoleh dari keseimbangan kurva pompa sentrifugal dan kurva sistem:
+\begin{equation}
+  H_0 - k_p Q^2 = H_{\text{back}} + \frac{v_1^2}{2g} + h_L(Q, D_2)
+  \label{eq:pompa}
+\end{equation}
+
+\subsection{Ketidakpastian Pengukuran}
+Mengacu pada panduan JCGM 100:2008~\cite{jcgm2008}, ketidakpastian baku Tipe A ($u_A = s/\sqrt{n}$) dari $n$ pencuplikan berulang digabungkan dengan ketidakpastian Tipe B ($u_B = a/\sqrt{3}$) menjadi ketidakpastian gabungan $u_c = \sqrt{u_A^2 + u_B^2}$. Untuk kecepatan $v_2 = 4Q / (\pi D_2^2)$, perambatan ketidakpastian memenuhi:
+\begin{equation}
+  \frac{u_c(v_2)}{v_2} = \sqrt{\left(\frac{u_c(Q)}{Q}\right)^2 + \left(2\,\frac{u_c(D_2)}{D_2}\right)^2}
+  \label{eq:uv2}
+\end{equation}
+
+\section{Metodologi Simulasi dan Rancangan Sistem}
+
+\subsection{Variabel Penelitian}
+Variabel bebas terdiri atas lima diameter penyempitan $D_2 \in \{25,40;\, 19,00;\, 12,70;\, 9,50;\, 6,35\}\text{ mm}$ ($\beta = 1,000;\, 0,7480;\, 0,5000;\, 0,3740;\, 0,2500$). Variabel kontrol mencakup diameter hulu dan pemulihan $D_1 = 25,40\text{ mm}$, panjang segmen $L_1 = 0,40\text{ m}$, $L_2 = 0,10\text{ m}$, $L_3 = 0,40\text{ m}$, head pompa ($H_0 = 6,50\text{ m}$, $k_p = 2,0\times 10^7\text{ s}^2/\text{m}^5$), head balik $H_{\text{back}} = 2,00\text{ m}$, serta sifat air pada $25^\circ\text{C}$ ($\rho = 997,0\text{ kg/m}^3$, $\mu = 8,90\times 10^{-4}\text{ Pa}\cdot\text{s}$). Variabel terikat yang diamati adalah $Q$, $v_2$, $P_1$, $P_2$, $\Delta P$, $h_L$, dan $Re_2$.
+
+\subsection{Arsitektur Rancangan Alat dan Emulasi Sensor Arduino Virtual}
+Karena penelitian dilaksanakan secara simulasi komputasional tanpa perakitan perangkat keras fisik, arsitektur alat pada Gambar~\ref{fig:skematik} dimodelkan melalui dua lapisan: (1) pemecah numerik hidraulika menggunakan metode \textit{bisection} dalam Python untuk memperoleh kondisi tunak sistem; dan (2) \textbf{simulator sensor Arduino virtual} yang meniru mekanisme akuisisi mikrokontroler ATmega328P pada jendela pencuplikan $1\text{ detik}$ ($n = 10$ sampel per variasi).
+
+\begin{figure}[H]
+  \centering
+  \resizebox{\linewidth}{!}{%
+  \begin{tikzpicture}[
+    >=Stealth,
+    font=\small,
+    box/.style={draw, rounded corners=2pt, fill=blue!5, minimum height=0.9cm, align=center},
+    sensor/.style={draw, rectangle, fill=orange!15, minimum width=1.45cm, minimum height=0.75cm, align=center, font=\footnotesize}
+  ]
+    % Aliran balik di bagian atas agar tidak memotong kabel sensor di bawah
+    \node[box, fill=cyan!10, minimum width=1.8cm, minimum height=1.1cm] (tank) at (0,0) {Reservoir\\Air};
+    \node[box, fill=green!10, minimum width=1.6cm, minimum height=0.95cm] (pump) at (2.7,0) {Pompa\\($H_0, k_p$)};
+    \draw[->, thick] (tank.east) -- (pump.west);
+
+    % Segmen pipa utama (Hulu D1, Penyempitan D2, Pemulihan D1)
+    \draw[thick, fill=gray!15] (4.1,0.22) rectangle (7.4,-0.22);
+    \node[above] at (5.75,0.28) {\footnotesize Hulu ($D_1 = 25,4\text{ mm}$)};
+    \draw[->, thick] (pump.east) -- (4.1,0);
+
+    \draw[thick, fill=gray!25] (7.4,0.10) rectangle (10.6,-0.10);
+    \node[above] at (9.0,0.28) {\footnotesize Penyempitan ($D_2$)};
+
+    \draw[thick, fill=gray!15] (10.6,0.22) rectangle (13.9,-0.22);
+    \node[above] at (12.25,0.28) {\footnotesize Pemulihan ($D_1$)};
+
+    % Garis sirkulasi balik lewat atas
+    \draw[->, thick] (13.9,0) -- (14.6,0) -- (14.6,1.25) -- (0,1.25) node[midway, above, font=\footnotesize] {Sirkulasi Balik ($H_{\text{back}} = 2,00\text{ m}$)} -- (tank.north);
+
+    % Sensor di bawah pipa dengan jarak horizontal cukup
+    \node[sensor] (sf) at (4.95,-1.25) {YF-S201\\(Pulsa/s)};
+    \draw[->, dashed] (4.95,-0.22) -- (sf.north);
+
+    \node[sensor] (sp1) at (6.75,-1.25) {Sensor $P_1$\\(Pin A0)};
+    \draw[->, dashed] (6.75,-0.22) -- (sp1.north);
+
+    \node[sensor] (sp2) at (9.00,-1.25) {Sensor $P_2$\\(Pin A1)};
+    \draw[->, dashed] (9.00,-0.10) -- (sp2.north);
+
+    % Kotak Arduino Virtual membentang tepat di bawah ketiga sensor
+    \node[box, fill=yellow!15, minimum width=5.6cm, minimum height=1.0cm] (ard) at (6.95,-2.85) {Model Sensor Arduino Virtual\\\footnotesize Pulsa INT0 + ADC 10-bit (0--1023)};
+
+    \draw[->, thick, blue!70!black] (sf.south) -- (sf.south |- ard.north);
+    \draw[->, thick, blue!70!black] (sp1.south) -- (sp1.south |- ard.north);
+    \draw[->, thick, blue!70!black] (sp2.south) -- (sp2.south |- ard.north);
+
+    % Kotak Python di sebelah kanan Arduino Virtual
+    \node[box, fill=gray!10, minimum width=3.9cm, minimum height=1.0cm] (pc) at (12.85,-2.85) {Skrip Python Tunggal\\\footnotesize Simulasi, Gnuplot, LaTeX};
+    \draw[->, thick, red!70!black] (ard.east) -- (pc.west) node[midway, above, font=\footnotesize] {CSV};
+  \end{tikzpicture}%
+  }
+  \caption{Skema konseptual sistem pipa uji, sensor virtual Arduino, dan alur pengolahan terpadu Python--Gnuplot--LaTeX.}
+  \label{fig:skematik}
+\end{figure}
+
+Pada emulasi sensor virtual, debit sesaat mengalami fluktuasi turbulen $\pm 1,0\%$ lalu dikuantisasi ke bilangan bulat pulsa sensor YF-S201 ($f = 7,5\,Q$) selama selang $1\text{ s}$. Kedua sinyal tekanan dikonversi menjadi tegangan ($0,5\text{--}4,5\text{ V}$ untuk $0\text{--}1200\text{ kPa}$), dicuplik sebanyak $16$ kali dengan resolusi ADC 10-bit ($0\text{--}1023$) beserta derau $\pm 0,5\text{ LSB}$, lalu dikonversi kembali ke satuan $\text{kPa}$. Komponen ketidakpastian Tipe B ditetapkan sebesar $u_B(D_2) = 0,05/\sqrt{3}\text{ mm}$, $u_B(P) = 0,50/\sqrt{3}\text{ kPa}$, dan $u_B(Q)/Q = 0,02/\sqrt{3}$.
+
+\section{Hasil dan Pembahasan}
+
+\subsection{Ringkasan Hasil Kuantitatif}
+Hasil perhitungan model viscous Python, teori Bernoulli ideal, serta statistik pembacaan sensor virtual Arduino ($n = 10$) disajikan pada Tabel~\ref{tab:debit} dan Tabel~\ref{tab:tekanan}.
+
+\begin{table}[H]
+  \centering
+  \caption{Hasil debit ($Q$), kecepatan di penyempitan ($v_2$), kehilangan head total ($h_L$), dan bilangan Reynolds ($Re_2$).}
+  \label{tab:debit}
+  \begin{tabular}{@{}cccccccc@{}}
+    \toprule
+    $D_2$ & $\beta$ & $Q_{\text{sim}}$ & $Q_{\text{ard}}\pm u_c$ & $v_{2,\text{sim}}$ & $v_{2,\text{ard}}\pm u_c$ & $h_{L,\text{sim}}$ & $Re_2$ \\
+    (mm) & ($D_2/D_1$) & (L/menit) & (L/menit) & (m/s) & (m/s) & (m) & (Simulasi) \\
+    \midrule
+    25,40 & 1,0000 & 28,202 & $28,200 \pm 0,343$ & 0,928 & $0,928 \pm 0,011$ & 0,0375 & 26\,394 \\
+    19,00 & 0,7480 & 27,998 & $28,040 \pm 0,346$ & 1,646 & $1,648 \pm 0,021$ & 0,1018 & 35\,030 \\
+    12,70 & 0,5000 & 26,162 & $26,040 \pm 0,314$ & 3,442 & $3,426 \pm 0,044$ & 0,6599 & 48\,969 \\
+    9,50 & 0,3740 & 21,908 & $21,933 \pm 0,261$ & 5,151 & $5,157 \pm 0,069$ & 1,8070 & 54\,821 \\
+    6,35 & 0,2500 & 12,576 & $12,587 \pm 0,151$ & 6,618 & $6,624 \pm 0,100$ & 3,6127 & 47\,078 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{table}[H]
+  \centering
+  \caption{Perbandingan tekanan statis ($P_1, P_2$) dan beda tekanan ($\Delta P$) antara teori Bernoulli ideal, simulasi Python, dan sensor virtual Arduino.}
+  \label{tab:tekanan}
+  \begin{tabular}{@{}cccccccc@{}}
+    \toprule
+    $D_2$ & $P_{1,\text{sim}}$ & $P_{1,\text{ard}}\pm u_c$ & $P_{2,\text{sim}}$ & $P_{2,\text{ard}}\pm u_c$ & $\Delta P_{\text{ideal}}$ & $\Delta P_{\text{sim}}$ & $\Delta P_{\text{ard}}\pm u_c$ \\
+    (mm) & (kPa) & (kPa) & (kPa) & (kPa) & (kPa) & (kPa) & (kPa) \\
+    \midrule
+    25,40 & 19,758 & $19,951 \pm 0,298$ & 19,738 & $19,960 \pm 0,306$ & 0,000 & 0,020 & $-0,009 \pm 0,431$ \\
+    19,00 & 20,388 & $20,436 \pm 0,294$ & 19,130 & $18,988 \pm 0,318$ & 0,928 & 1,258 & $1,448 \pm 0,427$ \\
+    12,70 & 25,863 & $25,871 \pm 0,315$ & 17,974 & $17,944 \pm 0,328$ & 5,537 & 7,889 & $7,927 \pm 0,436$ \\
+    9,50 & 37,117 & $36,932 \pm 0,308$ & 17,923 & $17,889 \pm 0,304$ & 12,969 & 19,195 & $19,043 \pm 0,426$ \\
+    6,35 & 54,837 & $54,830 \pm 0,295$ & 20,763 & $20,656 \pm 0,296$ & 21,749 & 34,074 & $34,173 \pm 0,422$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Visualisasi Grafik Gnuplot}
+Grafik perbandingan yang dirender langsung oleh skrip \texttt{plot\_grafik.gp} ditunjukkan pada Gambar~\ref{fig:grafik_debit} hingga Gambar~\ref{fig:grafik_headloss}.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.96\linewidth]{grafik_debit_kecepatan.png}
+  \caption{Pengaruh rasio penyempitan $\beta$ terhadap (a) debit aliran $Q$ dan (b) kecepatan aliran $v_2$ pada zona penyempitan.}
+  \label{fig:grafik_debit}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.96\linewidth]{grafik_tekanan.png}
+  \caption{Karakteristik (a) tekanan statis $P_1$ dan $P_2$, serta (b) perbandingan $\Delta P$ antara Bernoulli ideal, simulasi viscous Python, dan sensor virtual Arduino.}
+  \label{fig:grafik_tekanan}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.96\linewidth]{grafik_headloss_reynolds.png}
+  \caption{Variasi (a) kehilangan head total $h_L$ dan (b) bilangan Reynolds $Re_2$ terhadap rasio penyempitan $\beta$.}
+  \label{fig:grafik_headloss}
+\end{figure}
+
+\subsection{Pembahasan Fisis dan Evaluasi Ketidakpastian}
+Berdasarkan Tabel~\ref{tab:debit}--\ref{tab:tekanan} dan Gambar~\ref{fig:grafik_debit}--\ref{fig:grafik_headloss}, terdapat empat perilaku fisis utama yang teramati:
+\begin{enumerate}
+  \item \textbf{Kompensasi Debit terhadap Kecepatan Aliran:} Pengecilan diameter dari $25,40\text{ mm}$ menjadi $6,35\text{ mm}$ menurunkan debit pompa sebesar $55,4\%$ (dari $28,202$ menjadi $12,576\text{ L/menit}$) akibat meningkatnya hambatan hidraulik sistem. Meskipun debit berkurang, luas penampang mengecil sebesar faktor $16$ ($\beta^2 = 0,0625$) sehingga kecepatan rata-rata $v_2$ tetap melonjak dari $0,928\text{ m/s}$ menjadi $6,618\text{ m/s}$.
+  \item \textbf{Dinamika Tekanan Hulu ($P_1$) dan Zona Penyempitan ($P_2$):} Menurunnya debit menggeser titik kerja ke kiri sepanjang kurva pompa sehingga tekanan hulu $P_1$ naik dari $19,758\text{ kPa}$ menjadi $54,837\text{ kPa}$. Di zona penyempitan, $P_2$ awalnya turun dari $19,738\text{ kPa}$ menuju minimum $17,923\text{ kPa}$ pada $\beta = 0,3740$ akibat konversi energi tekan menjadi energi kinetik, lalu sedikit meningkat kembali ke $20,763\text{ kPa}$ pada $\beta = 0,2500$ karena kerugian ekspansi Borda-Carnot ($K_{Le} = 0,879$) memerlukan tekanan lokal lebih tinggi sebelum pemulihan hilir.
+  \item \textbf{Perbandingan Bernoulli Ideal vs Simulasi Viscous:} Beda tekanan simulasi $\Delta P_{\text{sim}}$ secara konsisten melampaui prediksi Bernoulli ideal ($\Delta P_{\text{ideal}}$). Pada $\beta = 0,5000$, $\Delta P_{\text{sim}}$ ($7,889\text{ kPa}$) lebih besar $42,5\%$ dibanding $\Delta P_{\text{ideal}}$ ($5,537\text{ kPa}$); pada $\beta = 0,2500$, selisihnya melebar menjadi $56,7\%$ ($34,074\text{ kPa}$ berbanding $21,749\text{ kPa}$). Hal ini menegaskan bahwa pada kontraksi mendadak dengan aliran turbulen ($Re_2 \in [26\,394;\, 54\,821]$), rugi minor $K_{Lc}$ dan gesekan segmen sempit tidak dapat diabaikan. Kehilangan head total $h_L$ naik drastis dari $0,0375\text{ m}$ menjadi $3,6127\text{ m}$.
+  \item \textbf{Kinerja Sensor Virtual Arduino dan Ketidakpastian:} Kuantisasi pulsa 1-detik pada YF-S201 dan ADC 10-bit pada sensor tekanan menghasilkan deviasi yang sangat kecil terhadap kurva model Python. Ketidakpastian baku gabungan berkisar $\pm 0,151\text{--}0,343\text{ L/menit}$ untuk debit dan $\pm 0,431\text{ kPa}$ untuk $\Delta P$, di mana komponen dominan berasal dari resolusi dan kalibrasi transduser tekanan rentang $0\text{--}1200\text{ kPa}$ ($\approx 1,17\text{ kPa}$ per langkah ADC tunggal sebelum \textit{oversampling}).
+\end{enumerate}
+
+\section{Kesimpulan}
+Berdasarkan hasil pemodelan numerik Python, emulasi sensor Arduino virtual, dan visualisasi Gnuplot dapat disimpulkan bahwa penyempitan diameter pipa ($\beta$ dari $1,000$ menjadi $0,250$) menurunkan debit aliran sebesar $55,4\%$, meningkatkan kecepatan lokal di penyempitan hingga lebih dari tujuh kali lipat ($6,618\text{ m/s}$), serta meningkatkan beda tekanan $\Delta P$ hingga $34,074\text{ kPa}$ dan kehilangan head total hingga $3,6127\text{ m}$. Kehilangan energi minor dan gesekan turbulen menyebabkan $\Delta P$ aktual sistem melebihi prediksi Bernoulli ideal hingga $56,7\%$ pada penyempitan tersempit. Seluruh data, grafik, dan analisis berhasil dihasilkan secara otomatis melalui satu skrip Python terpadu.
+
+\begin{thebibliography}{9}
+\bibitem{munson2013} B.~R. Munson, T.~H. Okiishi, W.~W. Huebsch, and A.~P. Rothmayer, \emph{Fundamentals of Fluid Mechanics}, 7th ed. Wiley, 2013.
+\bibitem{cengel2018} Y.~A. \c{C}engel and J.~M. Cimbala, \emph{Fluid Mechanics: Fundamentals and Applications}, 4th ed. McGraw-Hill, 2018.
+\bibitem{white2016} F.~M. White, \emph{Fluid Mechanics}, 8th ed. McGraw-Hill, 2016.
+\bibitem{fox2011} R.~W. Fox, A.~T. McDonald, and P.~J. Pritchard, \emph{Introduction to Fluid Mechanics}, 8th ed. Wiley, 2011.
+\bibitem{idelchik1994} I.~E. Idelchik, \emph{Handbook of Hydraulic Resistance}, 3rd ed. CRC Press, 1994.
+\bibitem{jcgm2008} JCGM, \emph{Evaluation of measurement data --- Guide to the expression of uncertainty in measurement (GUM)}, JCGM 100:2008.
+\bibitem{banzi2014} M. Banzi and M. Shiloh, \emph{Getting Started with Arduino}, 3rd ed. Maker Media, 2014.
+\end{thebibliography}
+
+\appendix
+\section{Referensi Program Arduino}
+\lstinputlisting[language=C++, caption={Kode referensi akuisisi sensor debit dan tekanan (\texttt{sensor\_aliran\_tekanan.ino}).}]{sensor_aliran_tekanan.ino}
+
+\section{Skrip Visualisasi Gnuplot}
+\lstinputlisting[caption={Skrip pembangkit grafik PNG (\texttt{plot\_grafik.gp}).}]{plot_grafik.gp}
+
+\end{document}

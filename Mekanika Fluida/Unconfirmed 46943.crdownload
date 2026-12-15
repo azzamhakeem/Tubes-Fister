@@ -1,0 +1,893 @@
+"""
+Skrip Tunggal Terpadu Proyek FISTER (Simulasi Penuh + Sensor Virtual Arduino)
+===========================================================================
+Judul: Analisis Pengaruh Penyempitan Diameter Pipa terhadap Karakteristik
+       Debit dan Tekanan Aliran Fluida Berbasis Arduino
+
+Menjalankan seluruh alur kerja dalam satu perintah dari 1 folder:
+1. Menghitung model teoretis (Kontinuitas & Bernoulli Ideal) dan simulasi
+   numerik aliran viscous (Darcy-Weisbach + Haaland + rugi kontraksi/ekspansi
+   + kurva pompa sentrifugal).
+2. Mengemulasikan pembacaan sensor Arduino virtual (kuantisasi pulsa YF-S201
+   1 detik + kuantisasi ADC 10-bit 0-1023 pada sensor tekanan + derau acak).
+3. Menghitung ketidakpastian Tipe A, Tipe B, dan perambatan ketidakpastian
+   gabungan (u_c), lalu mengekspor `data_simulasi_arduino.csv` & `hasil_gabungan.dat`.
+4. Membuat berkas referensi Arduino `sensor_aliran_tekanan.ino`.
+5. Membuat skrip `plot_grafik.gp` dan mengeksekusi Gnuplot untuk menghasilkan
+   3 grafik PNG resolusi tinggi.
+6. Menghasilkan dokumen LaTeX `paper_fister.tex` yang otomatis terisi angka
+   hasil komputasi, lalu mengompilasinya dengan `pdflatex` menjadi `paper_fister.pdf`.
+
+Penggunaan:
+    python jalankan_semua.py
+    python jalankan_semua.py --no-pdf   (lewati pemanggilan pdflatex)
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import math
+import random
+import shutil
+import statistics
+import subprocess
+from pathlib import Path
+from typing import Dict, List, Tuple
+
+# ---------------- KONSTANTA FISIKA FLUIDA (Air pada 25 C) ----------------
+RHO = 997.0           # Massa jenis air (kg/m^3)
+MU = 8.90e-4          # Viskositas dinamik air (Pa.s)
+G = 9.80665           # Percepatan gravitasi (m/s^2)
+EPSILON_PVC = 1.5e-6  # Kekasaran absolut pipa PVC halus (m)
+
+# ---------------- PARAMETER GEOMETRI & POMPA ----------------
+D1_M = 0.0254         # Diameter pipa hulu & pemulihan (25.40 mm = 1 inci)
+L1_M = 0.40           # Panjang segmen hulu (m)
+L2_M = 0.10           # Panjang segmen penyempitan (m)
+L3_M = 0.40           # Panjang segmen pemulihan hilir (m)
+H_BACK_M = 2.00       # Head balik hilir (m)
+
+H0_PUMP_M = 6.50      # Shutoff head pompa (m)
+K_PUMP = 2.0e7        # Konstanta kurva pompa (s^2/m^5)
+
+VARIASI_D2_MM = [25.40, 19.00, 12.70, 9.50, 6.35]
+
+# ---------------- PARAMETER SENSOR ARDUINO VIRTUAL ----------------
+FLOW_K_FACTOR = 7.5        # YF-S201: f(Hz) = 7.5 * Q(L/min)
+ADC_VREF = 5.0             # Tegangan referensi ADC Arduino (V)
+ADC_MAX = 1023             # Resolusi 10-bit
+V_MIN_P = 0.50             # Tegangan sensor tekanan pada 0 kPa
+V_MAX_P = 4.50             # Tegangan sensor tekanan pada 1200 kPa
+P_MAX_KPA = 1200.0         # Rentang penuh transduser tekanan (kPa)
+N_SAMPEL_VIRTUAL = 10      # Jumlah pembacaan 1-detik per variasi diameter
+RANDOM_SEED = 42           # Seed tetap agar hasil simulasi reproduksibel
+
+# Ketidakpastian Tipe B instrumen virtual
+U_DIAMETER_M = 0.05e-3 / math.sqrt(3)
+U_P_TYPE_B_KPA = 0.50 / math.sqrt(3)
+U_Q_TYPE_B_FRAC = 0.02 / math.sqrt(3)
+
+# Lokasi fallback executable pada Windows jika belum masuk PATH
+DEFAULT_GNUPLOT_PATHS = [
+    "gnuplot",
+    r"C:\Program Files\gnuplot\bin\gnuplot.exe",
+    r"C:\Program Files (x86)\gnuplot\bin\gnuplot.exe",
+]
+DEFAULT_PDFLATEX_PATHS = [
+    "pdflatex",
+    r"C:\Users\Hype AMD\AppData\Local\Programs\MiKTeX\miktex\bin\x64\pdflatex.exe",
+]
+
+
+def cari_binari(kandidat: List[str]) -> str | None:
+    for item in kandidat:
+        found = shutil.which(item)
+        if found:
+            return found
+        p = Path(item)
+        if p.is_file():
+            return str(p)
+    return None
+
+
+def luas_penampang(diameter_m: float) -> float:
+    return 0.25 * math.pi * (diameter_m ** 2)
+
+
+def bilangan_reynolds(debit_m3s: float, diameter_m: float) -> float:
+    v = debit_m3s / luas_penampang(diameter_m)
+    return (RHO * v * diameter_m) / MU
+
+
+def faktor_gesek_darcy(reynolds: float, diameter_m: float) -> float:
+    if reynolds <= 0.0:
+        return 0.0
+    if reynolds < 2300.0:
+        return 64.0 / reynolds
+    term = (EPSILON_PVC / (3.7 * diameter_m)) ** 1.11 + (6.9 / reynolds)
+    inv_sqrt_f = -1.8 * math.log10(term)
+    return 1.0 / (inv_sqrt_f ** 2)
+
+
+def total_head_sistem(debit_m3s: float, d2_m: float) -> Tuple[float, Dict[str, float]]:
+    if debit_m3s <= 1e-12:
+        return H_BACK_M, {
+            "v1": 0.0, "v2": 0.0, "re1": 0.0, "re2": 0.0,
+            "hf1": 0.0, "hfc": 0.0, "hf3": 0.0,
+            "kl_c": 0.0, "kl_e": 0.0, "hl_kontraksi": 0.0, "hl_ekspansi": 0.0,
+            "p1_kpa": 0.0, "p2_kpa": 0.0, "delta_p_kpa": 0.0,
+        }
+
+    a1 = luas_penampang(D1_M)
+    a2 = luas_penampang(d2_m)
+    v1 = debit_m3s / a1
+    v2 = debit_m3s / a2
+    beta = d2_m / D1_M
+
+    re1 = bilangan_reynolds(debit_m3s, D1_M)
+    re2 = bilangan_reynolds(debit_m3s, d2_m)
+    f1 = faktor_gesek_darcy(re1, D1_M)
+    f2 = faktor_gesek_darcy(re2, d2_m)
+
+    hf1 = f1 * (L1_M / D1_M) * (v1 ** 2) / (2.0 * G)
+    hfc = f2 * (L2_M / d2_m) * (v2 ** 2) / (2.0 * G)
+    hf3 = f1 * (L3_M / D1_M) * (v1 ** 2) / (2.0 * G)
+
+    kl_c = 0.42 * (1.0 - beta ** 2)
+    kl_e = (1.0 - beta ** 2) ** 2
+    hl_kontraksi = kl_c * (v2 ** 2) / (2.0 * G)
+    hl_ekspansi = kl_e * (v2 ** 2) / (2.0 * G)
+
+    h_out_kinetik = (v1 ** 2) / (2.0 * G)
+    h_sys = H_BACK_M + hf1 + hfc + hf3 + hl_kontraksi + hl_ekspansi + h_out_kinetik
+
+    p3_head = H_BACK_M + hf3
+    p2_head = p3_head + ((v1 ** 2 - v2 ** 2) / (2.0 * G)) + 0.5 * hfc + hl_ekspansi
+    p1_head = p2_head + ((v2 ** 2 - v1 ** 2) / (2.0 * G)) + hl_kontraksi + 0.5 * hfc
+
+    p1_kpa = (RHO * G * p1_head) / 1000.0
+    p2_kpa = (RHO * G * p2_head) / 1000.0
+
+    return h_sys, {
+        "v1": v1, "v2": v2, "re1": re1, "re2": re2,
+        "hf1": hf1, "hfc": hfc, "hf3": hf3,
+        "kl_c": kl_c, "kl_e": kl_e,
+        "hl_kontraksi": hl_kontraksi, "hl_ekspansi": hl_ekspansi,
+        "p1_kpa": p1_kpa, "p2_kpa": p2_kpa, "delta_p_kpa": p1_kpa - p2_kpa,
+    }
+
+
+def selesaikan_titik_operasi(d2_m: float) -> Dict[str, float]:
+    q_low = 1e-7
+    q_high = math.sqrt(H0_PUMP_M / K_PUMP) * 0.9999
+    for _ in range(100):
+        q_mid = 0.5 * (q_low + q_high)
+        h_pump = H0_PUMP_M - K_PUMP * (q_mid ** 2)
+        h_sys, _ = total_head_sistem(q_mid, d2_m)
+        if h_pump - h_sys > 0.0:
+            q_low = q_mid
+        else:
+            q_high = q_mid
+
+    q_op = 0.5 * (q_low + q_high)
+    _, detail = total_head_sistem(q_op, d2_m)
+    dp_ideal = 0.5 * RHO * (detail["v2"] ** 2 - detail["v1"] ** 2) / 1000.0
+    hl_total = (
+        detail["hf1"] + detail["hfc"] + detail["hf3"]
+        + detail["hl_kontraksi"] + detail["hl_ekspansi"]
+    )
+
+    return {
+        "d2_mm": d2_m * 1000.0,
+        "beta": d2_m / D1_M,
+        "q_m3s": q_op,
+        "q_lpm": q_op * 60000.0,
+        "v1": detail["v1"],
+        "v2": detail["v2"],
+        "re2": detail["re2"],
+        "kl_c": detail["kl_c"],
+        "kl_e": detail["kl_e"],
+        "hl_total_m": hl_total,
+        "p1_sim_kpa": detail["p1_kpa"],
+        "p2_sim_kpa": detail["p2_kpa"],
+        "dp_sim_kpa": detail["delta_p_kpa"],
+        "dp_ideal_kpa": dp_ideal,
+    }
+
+
+def emulasi_sensor_arduino(sim: Dict[str, float], rng: random.Random, t_start: float) -> List[Dict[str, float]]:
+    """
+    Mengemulasikan pembacaan Arduino Uno (1 detik per sampel):
+    - Sensor debit YF-S201: fluktuasi turbulen ~1.0% + kuantisasi jumlah pulsa integer.
+    - Sensor tekanan analog (0.5-4.5V -> 0-1200 kPa): kuantisasi ADC 10-bit (0-1023)
+      dengan rata-rata 16 bacaan dan derau listrik ringan.
+    """
+    baris: List[Dict[str, float]] = []
+    for k in range(N_SAMPEL_VIRTUAL):
+        # Fluktuasi aliran & kuantisasi pulsa 1-detik
+        q_inst_lpm = sim["q_lpm"] * rng.gauss(1.0, 0.010)
+        pulses = max(0, round(q_inst_lpm * FLOW_K_FACTOR))
+        freq_hz = float(pulses)  # window = 1.0 s
+        q_lpm_meas = freq_hz / FLOW_K_FACTOR
+        q_m3s_meas = q_lpm_meas / 60000.0
+
+        # Emulasi tegangan -> ADC 10-bit (oversampling 16x) -> tekanan kPa
+        def baca_tekanan_adc(p_true_kpa: float) -> float:
+            p_noisy = max(0.0, p_true_kpa + rng.gauss(0.0, 0.25))
+            v_sensor = V_MIN_P + (p_noisy / P_MAX_KPA) * (V_MAX_P - V_MIN_P)
+            adc_sum = 0
+            for _ in range(16):
+                adc_ideal = (v_sensor / ADC_VREF) * ADC_MAX
+                adc_sample = min(ADC_MAX, max(0, round(adc_ideal + rng.gauss(0.0, 0.5))))
+                adc_sum += adc_sample
+            v_avg = (adc_sum / 16.0) * (ADC_VREF / ADC_MAX)
+            return max(0.0, ((v_avg - V_MIN_P) / (V_MAX_P - V_MIN_P)) * P_MAX_KPA)
+
+        p1_meas = baca_tekanan_adc(sim["p1_sim_kpa"])
+        p2_meas = baca_tekanan_adc(sim["p2_sim_kpa"])
+        dp_meas = p1_meas - p2_meas
+
+        baris.append({
+            "waktu_s": t_start + k + 1.0,
+            "diameter_mm": sim["d2_mm"],
+            "pulsa": pulses,
+            "frekuensi_Hz": freq_hz,
+            "debit_Lpm": q_lpm_meas,
+            "debit_m3s": q_m3s_meas,
+            "tekanan1_kPa": p1_meas,
+            "tekanan2_kPa": p2_meas,
+            "deltaP_kPa": dp_meas,
+        })
+    return baris
+
+
+def hitung_statistik_dan_ketidakpastian(d_mm: float, rows: List[Dict[str, float]]) -> Dict[str, float]:
+    n = len(rows)
+    d_m = d_mm / 1000.0
+    area2 = luas_penampang(d_m)
+
+    q_lpm_list = [r["debit_Lpm"] for r in rows]
+    q_m3s_list = [r["debit_m3s"] for r in rows]
+    p1_list = [r["tekanan1_kPa"] for r in rows]
+    p2_list = [r["tekanan2_kPa"] for r in rows]
+    dp_list = [r["deltaP_kPa"] for r in rows]
+
+    q_lpm_mean = statistics.mean(q_lpm_list)
+    q_m3s_mean = statistics.mean(q_m3s_list)
+    p1_mean = statistics.mean(p1_list)
+    p2_mean = statistics.mean(p2_list)
+    dp_mean = statistics.mean(dp_list)
+
+    u_a_q_lpm = statistics.stdev(q_lpm_list) / math.sqrt(n)
+    u_a_q_m3s = statistics.stdev(q_m3s_list) / math.sqrt(n)
+    u_a_p1 = statistics.stdev(p1_list) / math.sqrt(n)
+    u_a_p2 = statistics.stdev(p2_list) / math.sqrt(n)
+    u_a_dp = statistics.stdev(dp_list) / math.sqrt(n)
+
+    u_c_q_lpm = math.hypot(u_a_q_lpm, U_Q_TYPE_B_FRAC * q_lpm_mean)
+    u_c_q_m3s = math.hypot(u_a_q_m3s, U_Q_TYPE_B_FRAC * q_m3s_mean)
+    u_c_p1 = math.hypot(u_a_p1, U_P_TYPE_B_KPA)
+    u_c_p2 = math.hypot(u_a_p2, U_P_TYPE_B_KPA)
+    u_c_dp = math.hypot(u_a_dp, math.sqrt(2.0) * U_P_TYPE_B_KPA)
+
+    v2_mean = q_m3s_mean / area2
+    rel_u_q = u_c_q_m3s / q_m3s_mean if q_m3s_mean > 0 else 0.0
+    rel_u_d = 2.0 * U_DIAMETER_M / d_m
+    u_c_v2 = v2_mean * math.hypot(rel_u_q, rel_u_d)
+
+    return {
+        "n": n,
+        "q_lpm_mean": q_lpm_mean,
+        "u_q_lpm": u_c_q_lpm,
+        "v2_mean": v2_mean,
+        "u_v2": u_c_v2,
+        "p1_mean": p1_mean,
+        "u_p1": u_c_p1,
+        "p2_mean": p2_mean,
+        "u_p2": u_c_p2,
+        "dp_mean": dp_mean,
+        "u_dp": u_c_dp,
+    }
+
+
+def tulis_arduino_ino(out_path: Path) -> None:
+    kode = r"""/*
+ * Referensi Firmware Arduino Uno/Nano (ATmega328P)
+ * Proyek FISTER: Pengukuran Debit (YF-S201) & Tekanan (A0, A1)
+ */
+#include <Arduino.h>
+
+const uint8_t PIN_FLOW = 2;
+const uint8_t PIN_P1   = A0;
+const uint8_t PIN_P2   = A1;
+
+const float FLOW_K = 7.5;
+const float V_REF = 5.0, ADC_MAX = 1023.0;
+const float V_MIN = 0.50, V_MAX = 4.50, P_MAX_KPA = 1200.0;
+const float DIAMETER_MM = 12.70;
+
+volatile uint32_t pulseCount = 0;
+unsigned long lastTime = 0;
+
+void ISR_flow() { pulseCount++; }
+
+float readVoltageAvg(uint8_t pin, uint8_t n) {
+  uint32_t s = 0;
+  for (uint8_t i = 0; i < n; i++) { s += analogRead(pin); delayMicroseconds(250); }
+  return ((float)s / n) * (V_REF / ADC_MAX);
+}
+
+float toKPa(float v) {
+  float p = ((v - V_MIN) / (V_MAX - V_MIN)) * P_MAX_KPA;
+  return (p < 0.0) ? 0.0 : p;
+}
+
+void setup() {
+  Serial.begin(9600);
+  pinMode(PIN_FLOW, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(PIN_FLOW), ISR_flow, RISING);
+  Serial.println(F("waktu_s,diameter_mm,pulsa,frekuensi_Hz,debit_Lpm,debit_m3s,tekanan1_kPa,tekanan2_kPa,deltaP_kPa"));
+  lastTime = millis();
+}
+
+void loop() {
+  unsigned long now = millis();
+  if (now - lastTime >= 1000) {
+    noInterrupts(); uint32_t p = pulseCount; pulseCount = 0; interrupts();
+    float dt = (now - lastTime) / 1000.0;
+    lastTime = now;
+    float f = p / dt;
+    float qLpm = f / FLOW_K;
+    float qM3s = qLpm / 60000.0;
+    float p1 = toKPa(readVoltageAvg(PIN_P1, 16));
+    float p2 = toKPa(readVoltageAvg(PIN_P2, 16));
+    Serial.print(now / 1000.0, 2); Serial.print(',');
+    Serial.print(DIAMETER_MM, 2); Serial.print(',');
+    Serial.print(p); Serial.print(',');
+    Serial.print(f, 2); Serial.print(',');
+    Serial.print(qLpm, 3); Serial.print(',');
+    Serial.print(qM3s, 6); Serial.print(',');
+    Serial.print(p1, 2); Serial.print(',');
+    Serial.print(p2, 2); Serial.print(',');
+    Serial.println(p1 - p2, 2);
+  }
+}
+"""
+    out_path.write_text(kode.strip() + "\n", encoding="utf-8")
+
+
+def tulis_skrip_gnuplot(out_path: Path) -> None:
+    gp = r"""# Skrip Visualisasi Gnuplot Proyek FISTER (Simulasi Numerik & Arduino Virtual)
+set datafile separator whitespace
+set encoding utf8
+set grid lw 0.8 lc rgb "#cccccc"
+set border 3 lw 1.2
+set tics nomirror out
+
+DATAFILE = "hasil_gabungan.dat"
+
+# 1. Grafik Debit (Q) dan Kecepatan Aliran (v2)
+set terminal pngcairo enhanced font "Arial,11" size 1200,520
+set output "grafik_debit_kecepatan.png"
+set multiplot layout 1,2 title "Pengaruh Rasio Penyempitan Pipa ({/Symbol b} = D_2/D_1) terhadap Debit dan Kecepatan" font ",13"
+
+set title "(a) Debit Aliran Q vs {/Symbol b}"
+set xlabel "Rasio Diameter {/Symbol b} = D_2 / D_1"
+set ylabel "Debit Aliran Q (L/menit)"
+set xrange [0.20:1.05]
+set yrange [0:34]
+set key bottom right box opaque
+plot DATAFILE using 2:3 with linespoints lw 2 pt 7 ps 1.1 lc rgb "#1f77b4" title "Model Viscous Python", \
+     DATAFILE using 2:4:5 with yerrorbars pt 5 ps 1.1 lw 1.5 lc rgb "#d62728" title "Sensor Virtual Arduino (+/- u_c)"
+
+set title "(b) Kecepatan di Penyempitan v_2 vs {/Symbol b}"
+set xlabel "Rasio Diameter {/Symbol b} = D_2 / D_1"
+set ylabel "Kecepatan Aliran v_2 (m/s)"
+set xrange [0.20:1.05]
+set yrange [0:7.5]
+set key top right box opaque
+plot DATAFILE using 2:6 with linespoints lw 2 pt 7 ps 1.1 lc rgb "#2ca02c" title "Model Viscous Python", \
+     DATAFILE using 2:7:8 with yerrorbars pt 5 ps 1.1 lw 1.5 lc rgb "#d62728" title "Sensor Virtual Arduino (+/- u_c)"
+
+unset multiplot
+unset output
+
+# 2. Grafik Tekanan Statis (P1, P2) dan Beda Tekanan (Delta P)
+set terminal pngcairo enhanced font "Arial,11" size 1200,520
+set output "grafik_tekanan.png"
+set multiplot layout 1,2 title "Karakteristik Tekanan Statis dan Penurunan Tekanan terhadap Penyempitan Pipa" font ",13"
+
+set title "(a) Tekanan Statis Hulu (P_1) dan Penyempitan (P_2)"
+set xlabel "Rasio Diameter {/Symbol b} = D_2 / D_1"
+set ylabel "Tekanan Gauge (kPa)"
+set xrange [0.20:1.05]
+set yrange [0:62]
+set key top right box opaque
+plot DATAFILE using 2:9 with lines lw 2 lc rgb "#1f77b4" title "P_1 Model Python", \
+     DATAFILE using 2:10:11 with yerrorbars pt 7 ps 1.0 lw 1.5 lc rgb "#1f77b4" title "P_1 Arduino Virtual", \
+     DATAFILE using 2:12 with lines lw 2 dt 2 lc rgb "#ff7f0e" title "P_2 Model Python", \
+     DATAFILE using 2:13:14 with yerrorbars pt 5 ps 1.0 lw 1.5 lc rgb "#ff7f0e" title "P_2 Arduino Virtual"
+
+set title "(b) Beda Tekanan {/Symbol D}P = P_1 - P_2: Teori vs Simulasi vs Sensor Virtual"
+set xlabel "Rasio Diameter {/Symbol b} = D_2 / D_1"
+set ylabel "Beda Tekanan {/Symbol D}P (kPa)"
+set xrange [0.20:1.05]
+set yrange [-2:40]
+set key top right box opaque
+plot DATAFILE using 2:15 with linespoints lw 2 dt 3 pt 9 ps 1.1 lc rgb "#7f7f7f" title "Teori Bernoulli Ideal", \
+     DATAFILE using 2:16 with linespoints lw 2 pt 7 ps 1.1 lc rgb "#1f77b4" title "Model Viscous Python", \
+     DATAFILE using 2:17:18 with yerrorbars pt 5 ps 1.1 lw 1.5 lc rgb "#d62728" title "Sensor Virtual Arduino (+/- u_c)"
+
+unset multiplot
+unset output
+
+# 3. Grafik Kehilangan Head (h_L) dan Bilangan Reynolds (Re_2)
+set terminal pngcairo enhanced font "Arial,11" size 1200,520
+set output "grafik_headloss_reynolds.png"
+set multiplot layout 1,2 title "Analisis Kehilangan Head dan Rezim Aliran pada Zona Penyempitan" font ",13"
+
+set title "(a) Kehilangan Head Total (h_L) vs {/Symbol b}"
+set xlabel "Rasio Diameter {/Symbol b} = D_2 / D_1"
+set ylabel "Kehilangan Head Total h_L (m)"
+set xrange [0.20:1.05]
+set yrange [0:4.2]
+set key top right box opaque
+plot DATAFILE using 2:19 with linespoints lw 2 pt 7 ps 1.2 lc rgb "#9467bd" title "h_L Total (Simulasi)"
+
+set title "(b) Bilangan Reynolds di Penyempitan (Re_2) vs {/Symbol b}"
+set xlabel "Rasio Diameter {/Symbol b} = D_2 / D_1"
+set ylabel "Bilangan Reynolds Re_2"
+set xrange [0.20:1.05]
+set yrange [0:62000]
+set key bottom left box opaque
+plot DATAFILE using 2:20 with linespoints lw 2 pt 7 ps 1.2 lc rgb "#8c564b" title "Re_2 (Simulasi)", \
+     4000 with lines lw 1.5 dt 2 lc rgb "#e377c2" title "Batas Aliran Turbulen (Re = 4000)"
+
+unset multiplot
+unset output
+"""
+    out_path.write_text(gp.strip() + "\n", encoding="utf-8")
+
+
+def buat_baris_tabel_debit(records: List[Tuple[Dict[str, float], Dict[str, float]]]) -> str:
+    clean_lines = []
+    for sim, ard in records:
+        re_str = f"{int(round(sim['re2'])):,}".replace(",", r"\,")
+        clean_lines.append(
+            f"    {sim['d2_mm']:.2f}".replace(".", ",")
+            + f" & {sim['beta']:.4f}".replace(".", ",")
+            + f" & {sim['q_lpm']:.3f}".replace(".", ",")
+            + f" & ${ard['q_lpm_mean']:.3f} \\pm {ard['u_q_lpm']:.3f}$".replace(".", ",")
+            + f" & {sim['v2']:.3f}".replace(".", ",")
+            + f" & ${ard['v2_mean']:.3f} \\pm {ard['u_v2']:.3f}$".replace(".", ",")
+            + f" & {sim['hl_total_m']:.4f}".replace(".", ",")
+            + f" & {re_str} \\\\"
+        )
+    return "\n".join(clean_lines)
+
+
+def buat_baris_tabel_tekanan(records: List[Tuple[Dict[str, float], Dict[str, float]]]) -> str:
+    clean_lines = []
+    for sim, ard in records:
+        clean_lines.append(
+            f"    {sim['d2_mm']:.2f}".replace(".", ",")
+            + f" & {sim['p1_sim_kpa']:.3f}".replace(".", ",")
+            + f" & ${ard['p1_mean']:.3f} \\pm {ard['u_p1']:.3f}$".replace(".", ",")
+            + f" & {sim['p2_sim_kpa']:.3f}".replace(".", ",")
+            + f" & ${ard['p2_mean']:.3f} \\pm {ard['u_p2']:.3f}$".replace(".", ",")
+            + f" & {sim['dp_ideal_kpa']:.3f}".replace(".", ",")
+            + f" & {sim['dp_sim_kpa']:.3f}".replace(".", ",")
+            + f" & ${ard['dp_mean']:.3f} \\pm {ard['u_dp']:.3f}$ \\\\".replace(".", ",")
+        )
+    return "\n".join(clean_lines)
+
+
+def tulis_latex_paper(
+    out_path: Path,
+    records: List[Tuple[Dict[str, float], Dict[str, float]]],
+) -> None:
+    tabel_debit = buat_baris_tabel_debit(records)
+    tabel_tekanan = buat_baris_tabel_tekanan(records)
+
+    # Ekstrak nilai kunci untuk narasi otomatis agar 100% sinkron dengan hasil perhitungan
+    s_max, a_max = records[0]   # D2 = 25.40 mm (beta = 1.0)
+    s_mid, _ = records[2]       # D2 = 12.70 mm (beta = 0.5)
+    s_95, _ = records[3]        # D2 = 9.50 mm  (beta = 0.374)
+    s_min, a_min = records[-1]  # D2 = 6.35 mm  (beta = 0.25)
+
+    penurunan_q_pct = (1.0 - s_min["q_lpm"] / s_max["q_lpm"]) * 100.0
+    selisih_dp_mid_pct = ((s_mid["dp_sim_kpa"] - s_mid["dp_ideal_kpa"]) / s_mid["dp_ideal_kpa"]) * 100.0
+    selisih_dp_min_pct = ((s_min["dp_sim_kpa"] - s_min["dp_ideal_kpa"]) / s_min["dp_ideal_kpa"]) * 100.0
+    re_min_val = min(int(round(s["re2"])) for s, _ in records)
+    re_max_val = max(int(round(s["re2"])) for s, _ in records)
+
+    def fmt(val: float, dec: int = 3) -> str:
+        return f"{val:.{dec}f}".replace(".", ",")
+
+    def fmt_int(val: int) -> str:
+        return f"{val:,}".replace(",", r"\,")
+
+    tex = rf"""\documentclass[11pt,a4paper]{{article}}
+
+\usepackage[utf8]{{inputenc}}
+\usepackage[T1]{{fontenc}}
+\usepackage[margin=2.4cm]{{geometry}}
+\usepackage{{amsmath,amssymb}}
+\usepackage{{graphicx}}
+\usepackage{{booktabs}}
+\usepackage{{float}}
+\usepackage{{xcolor}}
+\usepackage{{listings}}
+\usepackage{{tikz}}
+\usetikzlibrary{{arrows.meta,positioning}}
+\usepackage[colorlinks=true,linkcolor=blue!60!black,citecolor=blue!60!black,urlcolor=blue!60!black]{{hyperref}}
+
+\renewcommand{{\abstractname}}{{Abstrak}}
+\renewcommand{{\refname}}{{Daftar Pustaka}}
+\renewcommand{{\figurename}}{{Gambar}}
+\renewcommand{{\tablename}}{{Tabel}}
+
+\definecolor{{codebg}}{{rgb}}{{0.96,0.97,0.98}}
+\definecolor{{codegreen}}{{rgb}}{{0.10,0.45,0.15}}
+\definecolor{{codegray}}{{rgb}}{{0.45,0.45,0.45}}
+\definecolor{{codeblue}}{{rgb}}{{0.10,0.25,0.65}}
+
+\lstset{{
+  backgroundcolor=\color{{codebg}},
+  basicstyle=\ttfamily\footnotesize,
+  breaklines=true,
+  captionpos=b,
+  commentstyle=\color{{codegreen}}\itshape,
+  keywordstyle=\color{{codeblue}}\bfseries,
+  numberstyle=\tiny\color{{codegray}},
+  numbers=left,
+  numbersep=6pt,
+  frame=single,
+  rulecolor=\color{{black!20}},
+  showstringspaces=false,
+  tabsize=2
+}}
+
+\title{{\textbf{{Analisis Pengaruh Penyempitan Diameter Pipa terhadap Karakteristik Debit dan Tekanan Aliran Fluida Berbasis Simulasi Arduino dan Python}}}}
+
+\author{{
+  \textbf{{Muhammad Kevin Renzovero Al Imana}} (NIM: 2042261030)$^{{1}}$ \\
+  \textbf{{Azzam Hakeem Faadhil Kusuma}} (NIM: 2042261071)$^{{1}}$ \\[6pt]
+  {{\small $^{{1}}$Program Studi Teknologi Rekayasa Instrumentasi, Mata Kuliah Fisika Terapan (FISTER)}} \\
+  {{\small Institut Teknologi Sepuluh Nopember, Indonesia}}
+}}
+
+\date{{\today}}
+
+\begin{{document}}
+\maketitle
+
+\begin{{abstract}}
+Penyempitan diameter pipa mengubah distribusi kecepatan dan tekanan fluida sekaligus meningkatkan kehilangan energi hidraulik. Penelitian ini mengkaji pengaruh variasi rasio penyempitan diameter ($\beta = D_2/D_1$) terhadap karakteristik debit ($Q$), kecepatan ($v_2$), tekanan statis ($P_1, P_2$), beda tekanan ($\Delta P = P_1 - P_2$), dan kehilangan tekanan total ($h_L$) menggunakan pendekatan komputasi terpadu berbasis Python, model sensor virtual Arduino Uno, serta visualisasi Gnuplot. Pipa hulu berdiameter tetap $D_1 = 25,40\text{{ mm}}$ divariasikan dengan lima diameter penyempitan $D_2 \in \{{25,40;\, 19,00;\, 12,70;\, 9,50;\, 6,35\}}\text{{ mm}}$ ($\beta = 1,000$ hingga $0,250$) sepanjang $L_2 = 0,10\text{{ m}}$ dalam sistem pompa sirkulasi tertutup. Pengambilan data dilakukan melalui simulasi numerik aliran viscous (Darcy-Weisbach dengan faktor gesek Haaland serta rugi minor kontraksi dan ekspansi Borda-Carnot) yang digabungkan dengan emulasi respons sensor virtual Arduino (kuantisasi pulsa sensor aliran YF-S201 dan kuantisasi ADC 10-bit pada dua transduser tekanan). Hasil simulasi menunjukkan bahwa pengecilan $\beta$ dari $1,000$ ke $0,250$ menurunkan debit aliran sebesar ${fmt(penurunan_q_pct, 1)}\%$ (dari ${fmt(s_max['q_lpm'])}\text{{ L/menit}}$ menjadi ${fmt(s_min['q_lpm'])}\text{{ L/menit}}$), meningkatkan kecepatan pada penyempitan dari ${fmt(s_max['v2'])}\text{{ m/s}}$ menjadi ${fmt(s_min['v2'])}\text{{ m/s}}$, serta menaikkan beda tekanan $\Delta P$ dari ${fmt(s_max['dp_sim_kpa'])}\text{{ kPa}}$ menjadi ${fmt(s_min['dp_sim_kpa'])}\text{{ kPa}}$. Selisih antara prediksi Bernoulli ideal ($\Delta P_{{\text{{ideal}}}} = {fmt(s_min['dp_ideal_kpa'])}\text{{ kPa}}$) dan model viscous ($\Delta P_{{\text{{sim}}}} = {fmt(s_min['dp_sim_kpa'])}\text{{ kPa}}$) pada $\beta = 0,250$ mencapai ${fmt(selisih_dp_min_pct, 1)}\%$ akibat dominasi kehilangan head minor dan gesekan dinding pada rezim turbulen ($Re_2 \in [{fmt_int(re_min_val)};\, {fmt_int(re_max_val)}]$). Pembacaan sensor virtual Arduino mereproduksi kurva model dengan ketidakpastian baku gabungan berkisar $\pm {fmt(a_min['u_q_lpm'])}\text{{--}}{fmt(a_max['u_q_lpm'])}\text{{ L/menit}}$ untuk debit dan $\pm {fmt(a_max['u_dp'])}\text{{ kPa}}$ untuk beda tekanan.
+\end{{abstract}}
+
+\section{{Pendahuluan}}
+
+\subsection{{Latar Belakang Studi Kasus}}
+Aliran fluida melalui saluran tertutup dengan perubahan luas penampang merupakan salah satu kasus paling mendasar dalam mekanika fluida teknik, seperti pada sistem distribusi air, penukar kalor, katup pengatur aliran, dan alat ukur laju aliran tipe \textit{{Venturi}} maupun \textit{{orifice}}~\cite{{munson2013,cengel2018}}. Ketika fluida tak-termampatkan mengalir memasuki segmen pipa yang lebih sempit ($D_2 < D_1$), hukum kontinuitas menuntut terjadinya percepatan aliran sehingga energi kinetik meningkat dan tekanan statis lokal menurun~\cite{{white2016}}.
+
+Namun pada fluida nyata yang bersifat viskos, penyempitan mendadak disertai pemulihan diameter menimbulkan efek \textit{{vena contracta}}, pusaran separasi, dan disipasi energi permanen (\textit{{head loss}})~\cite{{fox2011,idelchik1994}}. Dalam instalasi yang digerakkan oleh pompa sentrifugal, bertambahnya kehilangan head mengakibatkan bergesernya titik kerja pompa sehingga debit total sistem ikut menurun. Oleh karena itu, kajian ini memadukan persamaan analitik mekanika fluida, pemodelan numerik Python, perancangan dan emulasi sensor mikrokontroler Arduino~\cite{{banzi2014}}, serta visualisasi grafik Gnuplot dalam satu alur komputasi reproduksibel.
+
+\subsection{{Rumusan Masalah dan Tujuan Penelitian}}
+Rumusan masalah dalam penelitian ini meliputi: (1) bagaimana pengaruh rasio penyempitan diameter pipa ($\beta = D_2/D_1$) terhadap debit ($Q$) dan kecepatan aliran ($v_2$) pada sistem pompa--pipa; (2) bagaimana respons tekanan statis ($P_1, P_2$), beda tekanan ($\Delta P$), dan kehilangan tekanan total ($h_L$) terhadap perubahan $\beta$; serta (3) bagaimana perbandingan antara teori Bernoulli ideal, simulasi numerik viscous Python, dan simulasi pembacaan sensor Arduino virtual beserta ketidakpastiannya. Tujuan penelitian ini adalah merumuskan model fisika terpadu, membangun skrip simulasi tunggal berbasis Python--Gnuplot--LaTeX, dan menganalisis pengaruh penyempitan diameter pipa secara kuantitatif.
+
+\section{{Dasar Teori}}
+
+\subsection{{Persamaan Kontinuitas dan Bernoulli}}
+Untuk aliran tunak satu dimensi fluida tak-termampatkan ($\rho = \text{{konstan}}$), laju aliran volumetrik atau debit $Q$ memenuhi persamaan kontinuitas~\cite{{munson2013}}:
+\begin{{equation}}
+  Q = A_1 v_1 = A_2 v_2, \qquad v_2 = v_1 \left(\frac{{D_1}}{{D_2}}\right)^2 = \frac{{v_1}}{{\beta^2}}
+  \label{{eq:kontinuitas}}
+\end{{equation}}
+dengan $A_i = \frac{{\pi}}{{4}} D_i^2$ dan $\beta = D_2 / D_1$. Pada kondisi ideal tanpa gesekan dan elevasi horizontal ($z_1 = z_2$), persamaan Bernoulli memberikan beda tekanan teoretis ideal:
+\begin{{equation}}
+  \Delta P_{{\text{{ideal}}}} = P_1 - P_2 = \frac{{1}}{{2}}\rho \left(v_2^2 - v_1^2\right) = \frac{{1}}{{2}}\rho v_2^2 \left(1 - \beta^4\right)
+  \label{{eq:bernoulli_ideal}}
+\end{{equation}}
+
+Pada fluida nyata, disipasi viskos antara penampang $1$ dan $2$ diperhitungkan melalui kehilangan head $h_{{L,1\rightarrow 2}}$~\cite{{cengel2018}}:
+\begin{{equation}}
+  \frac{{P_1}}{{\rho g}} + \frac{{v_1^2}}{{2g}} = \frac{{P_2}}{{\rho g}} + \frac{{v_2^2}}{{2g}} + h_{{L,1\rightarrow 2}}
+  \label{{eq:bernoulli_nyata}}
+\end{{equation}}
+
+\subsection{{Bilangan Reynolds, Kehilangan Tekanan, dan Titik Kerja Pompa}}
+Rezim aliran dikarakterisasi oleh bilangan Reynolds $Re = \rho v D / \mu$ (laminar $Re < 2300$, transisi $2300 \le Re \le 4000$, turbulen $Re > 4000$)~\cite{{fox2011}}. Kehilangan tekanan total meliputi rugi gesekan mayor Darcy-Weisbach dan rugi minor kontraksi/ekspansi mendadak~\cite{{white2016,idelchik1994}}:
+\begin{{equation}}
+  h_L = \sum_i f_i \frac{{L_i}}{{D_i}}\frac{{v_i^2}}{{2g}} + K_{{Lc}}\frac{{v_2^2}}{{2g}} + K_{{Le}}\frac{{v_2^2}}{{2g}}
+  \label{{eq:headloss}}
+\end{{equation}}
+dengan faktor gesek turbulen Haaland ($\varepsilon_{{\text{{PVC}}}} = 1,5\times 10^{{-6}}\text{{ m}}$), koefisien kontraksi mendadak $K_{{Lc}} = 0,42(1 - \beta^2)$, dan koefisien ekspansi Borda-Carnot $K_{{Le}} = (1 - \beta^2)^2$:
+\begin{{equation}}
+  \frac{{1}}{{\sqrt{{f}}}} = -1,8 \log_{{10}}\left[\left(\frac{{\varepsilon / D}}{{3,7}}\right)^{{1,11}} + \frac{{6,9}}{{Re}}\right]
+  \label{{eq:haaland}}
+\end{{equation}}
+Debit operasi $Q$ diperoleh dari keseimbangan kurva pompa sentrifugal dan kurva sistem:
+\begin{{equation}}
+  H_0 - k_p Q^2 = H_{{\text{{back}}}} + \frac{{v_1^2}}{{2g}} + h_L(Q, D_2)
+  \label{{eq:pompa}}
+\end{{equation}}
+
+\subsection{{Ketidakpastian Pengukuran}}
+Mengacu pada panduan JCGM 100:2008~\cite{{jcgm2008}}, ketidakpastian baku Tipe A ($u_A = s/\sqrt{{n}}$) dari $n$ pencuplikan berulang digabungkan dengan ketidakpastian Tipe B ($u_B = a/\sqrt{{3}}$) menjadi ketidakpastian gabungan $u_c = \sqrt{{u_A^2 + u_B^2}}$. Untuk kecepatan $v_2 = 4Q / (\pi D_2^2)$, perambatan ketidakpastian memenuhi:
+\begin{{equation}}
+  \frac{{u_c(v_2)}}{{v_2}} = \sqrt{{\left(\frac{{u_c(Q)}}{{Q}}\right)^2 + \left(2\,\frac{{u_c(D_2)}}{{D_2}}\right)^2}}
+  \label{{eq:uv2}}
+\end{{equation}}
+
+\section{{Metodologi Simulasi dan Rancangan Sistem}}
+
+\subsection{{Variabel Penelitian}}
+Variabel bebas terdiri atas lima diameter penyempitan $D_2 \in \{{25,40;\, 19,00;\, 12,70;\, 9,50;\, 6,35\}}\text{{ mm}}$ ($\beta = 1,000;\, 0,7480;\, 0,5000;\, 0,3740;\, 0,2500$). Variabel kontrol mencakup diameter hulu dan pemulihan $D_1 = 25,40\text{{ mm}}$, panjang segmen $L_1 = 0,40\text{{ m}}$, $L_2 = 0,10\text{{ m}}$, $L_3 = 0,40\text{{ m}}$, head pompa ($H_0 = 6,50\text{{ m}}$, $k_p = 2,0\times 10^7\text{{ s}}^2/\text{{m}}^5$), head balik $H_{{\text{{back}}}} = 2,00\text{{ m}}$, serta sifat air pada $25^\circ\text{{C}}$ ($\rho = 997,0\text{{ kg/m}}^3$, $\mu = 8,90\times 10^{{-4}}\text{{ Pa}}\cdot\text{{s}}$). Variabel terikat yang diamati adalah $Q$, $v_2$, $P_1$, $P_2$, $\Delta P$, $h_L$, dan $Re_2$.
+
+\subsection{{Arsitektur Rancangan Alat dan Emulasi Sensor Arduino Virtual}}
+Karena penelitian dilaksanakan secara simulasi komputasional tanpa perakitan perangkat keras fisik, arsitektur alat pada Gambar~\ref{{fig:skematik}} dimodelkan melalui dua lapisan: (1) pemecah numerik hidraulika menggunakan metode \textit{{bisection}} dalam Python untuk memperoleh kondisi tunak sistem; dan (2) \textbf{{simulator sensor Arduino virtual}} yang meniru mekanisme akuisisi mikrokontroler ATmega328P pada jendela pencuplikan $1\text{{ detik}}$ ($n = {N_SAMPEL_VIRTUAL}$ sampel per variasi).
+
+\begin{{figure}}[H]
+  \centering
+  \resizebox{{\linewidth}}{{!}}{{%
+  \begin{{tikzpicture}}[
+    >=Stealth,
+    font=\small,
+    box/.style={{draw, rounded corners=2pt, fill=blue!5, minimum height=0.9cm, align=center}},
+    sensor/.style={{draw, rectangle, fill=orange!15, minimum width=1.45cm, minimum height=0.75cm, align=center, font=\footnotesize}}
+  ]
+    % Aliran balik di bagian atas agar tidak memotong kabel sensor di bawah
+    \node[box, fill=cyan!10, minimum width=1.8cm, minimum height=1.1cm] (tank) at (0,0) {{Reservoir\\Air}};
+    \node[box, fill=green!10, minimum width=1.6cm, minimum height=0.95cm] (pump) at (2.7,0) {{Pompa\\($H_0, k_p$)}};
+    \draw[->, thick] (tank.east) -- (pump.west);
+
+    % Segmen pipa utama (Hulu D1, Penyempitan D2, Pemulihan D1)
+    \draw[thick, fill=gray!15] (4.1,0.22) rectangle (7.4,-0.22);
+    \node[above] at (5.75,0.28) {{\footnotesize Hulu ($D_1 = 25,4\text{{ mm}}$)}};
+    \draw[->, thick] (pump.east) -- (4.1,0);
+
+    \draw[thick, fill=gray!25] (7.4,0.10) rectangle (10.6,-0.10);
+    \node[above] at (9.0,0.28) {{\footnotesize Penyempitan ($D_2$)}};
+
+    \draw[thick, fill=gray!15] (10.6,0.22) rectangle (13.9,-0.22);
+    \node[above] at (12.25,0.28) {{\footnotesize Pemulihan ($D_1$)}};
+
+    % Garis sirkulasi balik lewat atas
+    \draw[->, thick] (13.9,0) -- (14.6,0) -- (14.6,1.25) -- (0,1.25) node[midway, above, font=\footnotesize] {{Sirkulasi Balik ($H_{{\text{{back}}}} = 2,00\text{{ m}}$)}} -- (tank.north);
+
+    % Sensor di bawah pipa dengan jarak horizontal cukup
+    \node[sensor] (sf) at (4.95,-1.25) {{YF-S201\\(Pulsa/s)}};
+    \draw[->, dashed] (4.95,-0.22) -- (sf.north);
+
+    \node[sensor] (sp1) at (6.75,-1.25) {{Sensor $P_1$\\(Pin A0)}};
+    \draw[->, dashed] (6.75,-0.22) -- (sp1.north);
+
+    \node[sensor] (sp2) at (9.00,-1.25) {{Sensor $P_2$\\(Pin A1)}};
+    \draw[->, dashed] (9.00,-0.10) -- (sp2.north);
+
+    % Kotak Arduino Virtual membentang tepat di bawah ketiga sensor
+    \node[box, fill=yellow!15, minimum width=5.6cm, minimum height=1.0cm] (ard) at (6.95,-2.85) {{Model Sensor Arduino Virtual\\\footnotesize Pulsa INT0 + ADC 10-bit (0--1023)}};
+
+    \draw[->, thick, blue!70!black] (sf.south) -- (sf.south |- ard.north);
+    \draw[->, thick, blue!70!black] (sp1.south) -- (sp1.south |- ard.north);
+    \draw[->, thick, blue!70!black] (sp2.south) -- (sp2.south |- ard.north);
+
+    % Kotak Python di sebelah kanan Arduino Virtual
+    \node[box, fill=gray!10, minimum width=3.9cm, minimum height=1.0cm] (pc) at (12.85,-2.85) {{Skrip Python Tunggal\\\footnotesize Simulasi, Gnuplot, LaTeX}};
+    \draw[->, thick, red!70!black] (ard.east) -- (pc.west) node[midway, above, font=\footnotesize] {{CSV}};
+  \end{{tikzpicture}}%
+  }}
+  \caption{{Skema konseptual sistem pipa uji, sensor virtual Arduino, dan alur pengolahan terpadu Python--Gnuplot--LaTeX.}}
+  \label{{fig:skematik}}
+\end{{figure}}
+
+Pada emulasi sensor virtual, debit sesaat mengalami fluktuasi turbulen $\pm 1,0\%$ lalu dikuantisasi ke bilangan bulat pulsa sensor YF-S201 ($f = 7,5\,Q$) selama selang $1\text{{ s}}$. Kedua sinyal tekanan dikonversi menjadi tegangan ($0,5\text{{--}}4,5\text{{ V}}$ untuk $0\text{{--}}1200\text{{ kPa}}$), dicuplik sebanyak $16$ kali dengan resolusi ADC 10-bit ($0\text{{--}}1023$) beserta derau $\pm 0,5\text{{ LSB}}$, lalu dikonversi kembali ke satuan $\text{{kPa}}$. Komponen ketidakpastian Tipe B ditetapkan sebesar $u_B(D_2) = 0,05/\sqrt{{3}}\text{{ mm}}$, $u_B(P) = 0,50/\sqrt{{3}}\text{{ kPa}}$, dan $u_B(Q)/Q = 0,02/\sqrt{{3}}$.
+
+\section{{Hasil dan Pembahasan}}
+
+\subsection{{Ringkasan Hasil Kuantitatif}}
+Hasil perhitungan model viscous Python, teori Bernoulli ideal, serta statistik pembacaan sensor virtual Arduino ($n = {N_SAMPEL_VIRTUAL}$) disajikan pada Tabel~\ref{{tab:debit}} dan Tabel~\ref{{tab:tekanan}}.
+
+\begin{{table}}[H]
+  \centering
+  \caption{{Hasil debit ($Q$), kecepatan di penyempitan ($v_2$), kehilangan head total ($h_L$), dan bilangan Reynolds ($Re_2$).}}
+  \label{{tab:debit}}
+  \begin{{tabular}}{{@{{}}cccccccc@{{}}}}
+    \toprule
+    $D_2$ & $\beta$ & $Q_{{\text{{sim}}}}$ & $Q_{{\text{{ard}}}}\pm u_c$ & $v_{{2,\text{{sim}}}}$ & $v_{{2,\text{{ard}}}}\pm u_c$ & $h_{{L,\text{{sim}}}}$ & $Re_2$ \\
+    (mm) & ($D_2/D_1$) & (L/menit) & (L/menit) & (m/s) & (m/s) & (m) & (Simulasi) \\
+    \midrule
+{tabel_debit}
+    \bottomrule
+  \end{{tabular}}
+\end{{table}}
+
+\begin{{table}}[H]
+  \centering
+  \caption{{Perbandingan tekanan statis ($P_1, P_2$) dan beda tekanan ($\Delta P$) antara teori Bernoulli ideal, simulasi Python, dan sensor virtual Arduino.}}
+  \label{{tab:tekanan}}
+  \begin{{tabular}}{{@{{}}cccccccc@{{}}}}
+    \toprule
+    $D_2$ & $P_{{1,\text{{sim}}}}$ & $P_{{1,\text{{ard}}}}\pm u_c$ & $P_{{2,\text{{sim}}}}$ & $P_{{2,\text{{ard}}}}\pm u_c$ & $\Delta P_{{\text{{ideal}}}}$ & $\Delta P_{{\text{{sim}}}}$ & $\Delta P_{{\text{{ard}}}}\pm u_c$ \\
+    (mm) & (kPa) & (kPa) & (kPa) & (kPa) & (kPa) & (kPa) & (kPa) \\
+    \midrule
+{tabel_tekanan}
+    \bottomrule
+  \end{{tabular}}
+\end{{table}}
+
+\subsection{{Visualisasi Grafik Gnuplot}}
+Grafik perbandingan yang dirender langsung oleh skrip \texttt{{plot\_grafik.gp}} ditunjukkan pada Gambar~\ref{{fig:grafik_debit}} hingga Gambar~\ref{{fig:grafik_headloss}}.
+
+\begin{{figure}}[H]
+  \centering
+  \includegraphics[width=0.96\linewidth]{{grafik_debit_kecepatan.png}}
+  \caption{{Pengaruh rasio penyempitan $\beta$ terhadap (a) debit aliran $Q$ dan (b) kecepatan aliran $v_2$ pada zona penyempitan.}}
+  \label{{fig:grafik_debit}}
+\end{{figure}}
+
+\begin{{figure}}[H]
+  \centering
+  \includegraphics[width=0.96\linewidth]{{grafik_tekanan.png}}
+  \caption{{Karakteristik (a) tekanan statis $P_1$ dan $P_2$, serta (b) perbandingan $\Delta P$ antara Bernoulli ideal, simulasi viscous Python, dan sensor virtual Arduino.}}
+  \label{{fig:grafik_tekanan}}
+\end{{figure}}
+
+\begin{{figure}}[H]
+  \centering
+  \includegraphics[width=0.96\linewidth]{{grafik_headloss_reynolds.png}}
+  \caption{{Variasi (a) kehilangan head total $h_L$ dan (b) bilangan Reynolds $Re_2$ terhadap rasio penyempitan $\beta$.}}
+  \label{{fig:grafik_headloss}}
+\end{{figure}}
+
+\subsection{{Pembahasan Fisis dan Evaluasi Ketidakpastian}}
+Berdasarkan Tabel~\ref{{tab:debit}}--\ref{{tab:tekanan}} dan Gambar~\ref{{fig:grafik_debit}}--\ref{{fig:grafik_headloss}}, terdapat empat perilaku fisis utama yang teramati:
+\begin{{enumerate}}
+  \item \textbf{{Kompensasi Debit terhadap Kecepatan Aliran:}} Pengecilan diameter dari $25,40\text{{ mm}}$ menjadi $6,35\text{{ mm}}$ menurunkan debit pompa sebesar ${fmt(penurunan_q_pct, 1)}\%$ (dari ${fmt(s_max['q_lpm'])}$ menjadi ${fmt(s_min['q_lpm'])}\text{{ L/menit}}$) akibat meningkatnya hambatan hidraulik sistem. Meskipun debit berkurang, luas penampang mengecil sebesar faktor $16$ ($\beta^2 = 0,0625$) sehingga kecepatan rata-rata $v_2$ tetap melonjak dari ${fmt(s_max['v2'])}\text{{ m/s}}$ menjadi ${fmt(s_min['v2'])}\text{{ m/s}}$.
+  \item \textbf{{Dinamika Tekanan Hulu ($P_1$) dan Zona Penyempitan ($P_2$):}} Menurunnya debit menggeser titik kerja ke kiri sepanjang kurva pompa sehingga tekanan hulu $P_1$ naik dari ${fmt(s_max['p1_sim_kpa'])}\text{{ kPa}}$ menjadi ${fmt(s_min['p1_sim_kpa'])}\text{{ kPa}}$. Di zona penyempitan, $P_2$ awalnya turun dari ${fmt(s_max['p2_sim_kpa'])}\text{{ kPa}}$ menuju minimum ${fmt(s_95['p2_sim_kpa'])}\text{{ kPa}}$ pada $\beta = 0,3740$ akibat konversi energi tekan menjadi energi kinetik, lalu sedikit meningkat kembali ke ${fmt(s_min['p2_sim_kpa'])}\text{{ kPa}}$ pada $\beta = 0,2500$ karena kerugian ekspansi Borda-Carnot ($K_{{Le}} = 0,879$) memerlukan tekanan lokal lebih tinggi sebelum pemulihan hilir.
+  \item \textbf{{Perbandingan Bernoulli Ideal vs Simulasi Viscous:}} Beda tekanan simulasi $\Delta P_{{\text{{sim}}}}$ secara konsisten melampaui prediksi Bernoulli ideal ($\Delta P_{{\text{{ideal}}}}$). Pada $\beta = 0,5000$, $\Delta P_{{\text{{sim}}}}$ (${fmt(s_mid['dp_sim_kpa'])}\text{{ kPa}}$) lebih besar ${fmt(selisih_dp_mid_pct, 1)}\%$ dibanding $\Delta P_{{\text{{ideal}}}}$ (${fmt(s_mid['dp_ideal_kpa'])}\text{{ kPa}}$); pada $\beta = 0,2500$, selisihnya melebar menjadi ${fmt(selisih_dp_min_pct, 1)}\%$ (${fmt(s_min['dp_sim_kpa'])}\text{{ kPa}}$ berbanding ${fmt(s_min['dp_ideal_kpa'])}\text{{ kPa}}$). Hal ini menegaskan bahwa pada kontraksi mendadak dengan aliran turbulen ($Re_2 \in [{fmt_int(re_min_val)};\, {fmt_int(re_max_val)}]$), rugi minor $K_{{Lc}}$ dan gesekan segmen sempit tidak dapat diabaikan. Kehilangan head total $h_L$ naik drastis dari ${fmt(s_max['hl_total_m'], 4)}\text{{ m}}$ menjadi ${fmt(s_min['hl_total_m'], 4)}\text{{ m}}$.
+  \item \textbf{{Kinerja Sensor Virtual Arduino dan Ketidakpastian:}} Kuantisasi pulsa 1-detik pada YF-S201 dan ADC 10-bit pada sensor tekanan menghasilkan deviasi yang sangat kecil terhadap kurva model Python. Ketidakpastian baku gabungan berkisar $\pm {fmt(a_min['u_q_lpm'])}\text{{--}}{fmt(a_max['u_q_lpm'])}\text{{ L/menit}}$ untuk debit dan $\pm {fmt(a_max['u_dp'])}\text{{ kPa}}$ untuk $\Delta P$, di mana komponen dominan berasal dari resolusi dan kalibrasi transduser tekanan rentang $0\text{{--}}1200\text{{ kPa}}$ ($\approx 1,17\text{{ kPa}}$ per langkah ADC tunggal sebelum \textit{{oversampling}}).
+\end{{enumerate}}
+
+\section{{Kesimpulan}}
+Berdasarkan hasil pemodelan numerik Python, emulasi sensor Arduino virtual, dan visualisasi Gnuplot dapat disimpulkan bahwa penyempitan diameter pipa ($\beta$ dari $1,000$ menjadi $0,250$) menurunkan debit aliran sebesar ${fmt(penurunan_q_pct, 1)}\%$, meningkatkan kecepatan lokal di penyempitan hingga lebih dari tujuh kali lipat (${fmt(s_min['v2'])}\text{{ m/s}}$), serta meningkatkan beda tekanan $\Delta P$ hingga ${fmt(s_min['dp_sim_kpa'])}\text{{ kPa}}$ dan kehilangan head total hingga ${fmt(s_min['hl_total_m'], 4)}\text{{ m}}$. Kehilangan energi minor dan gesekan turbulen menyebabkan $\Delta P$ aktual sistem melebihi prediksi Bernoulli ideal hingga ${fmt(selisih_dp_min_pct, 1)}\%$ pada penyempitan tersempit. Seluruh data, grafik, dan analisis berhasil dihasilkan secara otomatis melalui satu skrip Python terpadu.
+
+\begin{{thebibliography}}{{9}}
+\bibitem{{munson2013}} B.~R. Munson, T.~H. Okiishi, W.~W. Huebsch, and A.~P. Rothmayer, \emph{{Fundamentals of Fluid Mechanics}}, 7th ed. Wiley, 2013.
+\bibitem{{cengel2018}} Y.~A. \c{{C}}engel and J.~M. Cimbala, \emph{{Fluid Mechanics: Fundamentals and Applications}}, 4th ed. McGraw-Hill, 2018.
+\bibitem{{white2016}} F.~M. White, \emph{{Fluid Mechanics}}, 8th ed. McGraw-Hill, 2016.
+\bibitem{{fox2011}} R.~W. Fox, A.~T. McDonald, and P.~J. Pritchard, \emph{{Introduction to Fluid Mechanics}}, 8th ed. Wiley, 2011.
+\bibitem{{idelchik1994}} I.~E. Idelchik, \emph{{Handbook of Hydraulic Resistance}}, 3rd ed. CRC Press, 1994.
+\bibitem{{jcgm2008}} JCGM, \emph{{Evaluation of measurement data --- Guide to the expression of uncertainty in measurement (GUM)}}, JCGM 100:2008.
+\bibitem{{banzi2014}} M. Banzi and M. Shiloh, \emph{{Getting Started with Arduino}}, 3rd ed. Maker Media, 2014.
+\end{{thebibliography}}
+
+\appendix
+\section{{Referensi Program Arduino}}
+\lstinputlisting[language=C++, caption={{Kode referensi akuisisi sensor debit dan tekanan (\texttt{{sensor\_aliran\_tekanan.ino}}).}}]{{sensor_aliran_tekanan.ino}}
+
+\section{{Skrip Visualisasi Gnuplot}}
+\lstinputlisting[caption={{Skrip pembangkit grafik PNG (\texttt{{plot\_grafik.gp}}).}}]{{plot_grafik.gp}}
+
+\end{{document}}
+"""
+    out_path.write_text(tex, encoding="utf-8")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Jalankan simulasi FISTER, Gnuplot, dan LaTeX dalam satu skrip.")
+    parser.add_argument("--no-pdf", action="store_true", help="Lewati kompilasi pdflatex.")
+    args = parser.parse_args()
+
+    work_dir = Path(__file__).resolve().parent
+    rng = random.Random(RANDOM_SEED)
+
+    # 1. Hitung simulasi & emulasi sensor virtual Arduino
+    csv_rows: List[Dict[str, float]] = []
+    records: List[Tuple[Dict[str, float], Dict[str, float]]] = []
+    t_cursor = 0.0
+
+    for d_mm in VARIASI_D2_MM:
+        sim = selesaikan_titik_operasi(d_mm / 1000.0)
+        sensor_rows = emulasi_sensor_arduino(sim, rng, t_cursor)
+        t_cursor += N_SAMPEL_VIRTUAL
+        csv_rows.extend(sensor_rows)
+        ard_stats = hitung_statistik_dan_ketidakpastian(d_mm, sensor_rows)
+        records.append((sim, ard_stats))
+
+    # 2. Simpan CSV data sensor virtual Arduino
+    csv_path = work_dir / "data_simulasi_arduino.csv"
+    with csv_path.open("w", encoding="utf-8", newline="") as f:
+        fieldnames = [
+            "waktu_s", "diameter_mm", "pulsa", "frekuensi_Hz",
+            "debit_Lpm", "debit_m3s", "tekanan1_kPa", "tekanan2_kPa", "deltaP_kPa",
+        ]
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for r in csv_rows:
+            writer.writerow({
+                "waktu_s": f"{r['waktu_s']:.2f}",
+                "diameter_mm": f"{r['diameter_mm']:.2f}",
+                "pulsa": int(r["pulsa"]),
+                "frekuensi_Hz": f"{r['frekuensi_Hz']:.2f}",
+                "debit_Lpm": f"{r['debit_Lpm']:.3f}",
+                "debit_m3s": f"{r['debit_m3s']:.6f}",
+                "tekanan1_kPa": f"{r['tekanan1_kPa']:.2f}",
+                "tekanan2_kPa": f"{r['tekanan2_kPa']:.2f}",
+                "deltaP_kPa": f"{r['deltaP_kPa']:.2f}",
+            })
+
+    # 3. Simpan hasil_gabungan.dat untuk Gnuplot
+    dat_path = work_dir / "hasil_gabungan.dat"
+    cols = [
+        "d2_mm", "beta", "q_sim_lpm", "q_ard_lpm", "u_q_lpm",
+        "v2_sim_ms", "v2_ard_ms", "u_v2_ms",
+        "p1_sim_kpa", "p1_ard_kpa", "u_p1_kpa",
+        "p2_sim_kpa", "p2_ard_kpa", "u_p2_kpa",
+        "dp_ideal_kpa", "dp_sim_kpa", "dp_ard_kpa", "u_dp_kpa",
+        "hl_total_m", "re2",
+    ]
+    with dat_path.open("w", encoding="utf-8") as f:
+        f.write("# " + " ".join(cols) + "\n")
+        for sim, ard in records:
+            vals = [
+                f"{sim['d2_mm']:.2f}", f"{sim['beta']:.4f}",
+                f"{sim['q_lpm']:.4f}", f"{ard['q_lpm_mean']:.4f}", f"{ard['u_q_lpm']:.4f}",
+                f"{sim['v2']:.4f}", f"{ard['v2_mean']:.4f}", f"{ard['u_v2']:.4f}",
+                f"{sim['p1_sim_kpa']:.3f}", f"{ard['p1_mean']:.3f}", f"{ard['u_p1']:.3f}",
+                f"{sim['p2_sim_kpa']:.3f}", f"{ard['p2_mean']:.3f}", f"{ard['u_p2']:.3f}",
+                f"{sim['dp_ideal_kpa']:.3f}", f"{sim['dp_sim_kpa']:.3f}",
+                f"{ard['dp_mean']:.3f}", f"{ard['u_dp']:.3f}",
+                f"{sim['hl_total_m']:.4f}", f"{sim['re2']:.1f}",
+            ]
+            f.write(" ".join(vals) + "\n")
+
+    # 4. Buat berkas referensi Arduino .ino dan skrip Gnuplot .gp
+    ino_path = work_dir / "sensor_aliran_tekanan.ino"
+    gp_path = work_dir / "plot_grafik.gp"
+    tulis_arduino_ino(ino_path)
+    tulis_skrip_gnuplot(gp_path)
+
+    print("=== RINGKASAN SIMULASI FISTER ===")
+    print(f"{'D2(mm)':>7} {'beta':>6} {'Q_sim':>8} {'Q_ard':>8} {'v2_sim':>8} {'dP_id':>8} {'dP_sim':>8} {'dP_ard':>8} {'Re2':>8}")
+    for sim, ard in records:
+        print(
+            f"{sim['d2_mm']:7.2f} {sim['beta']:6.4f} {sim['q_lpm']:8.3f} {ard['q_lpm_mean']:8.3f} "
+            f"{sim['v2']:8.3f} {sim['dp_ideal_kpa']:8.3f} {sim['dp_sim_kpa']:8.3f} "
+            f"{ard['dp_mean']:8.3f} {sim['re2']:8.0f}"
+        )
+
+    # 5. Jalankan Gnuplot
+    gnuplot_exe = cari_binari(DEFAULT_GNUPLOT_PATHS)
+    if gnuplot_exe:
+        print(f"\nMenjalankan Gnuplot: {gnuplot_exe}")
+        subprocess.run([gnuplot_exe, str(gp_path.name)], cwd=work_dir, check=True)
+        print("Grafik PNG berhasil dibuat di folder kerja.")
+    else:
+        print("\n[PERINGATAN] gnuplot.exe tidak ditemukan; lewati pembuatan PNG.")
+
+    # 6. Buat berkas LaTeX dan jalankan pdflatex
+    tex_path = work_dir / "paper_fister.tex"
+    tulis_latex_paper(tex_path, records)
+    print(f"Berkas LaTeX ditulis: {tex_path.name}")
+
+    if not args.no_pdf:
+        pdflatex_exe = cari_binari(DEFAULT_PDFLATEX_PATHS)
+        if pdflatex_exe:
+            print(f"\nMengompilasi PDF dengan pdflatex: {pdflatex_exe}")
+            for run_idx in (1, 2):
+                subprocess.run(
+                    [pdflatex_exe, "-interaction=nonstopmode", str(tex_path.name)],
+                    cwd=work_dir,
+                    check=True,
+                )
+                print(f"Kompilasi pass {run_idx}/2 selesai.")
+            print(f"PDF berhasil dibuat: {work_dir / 'paper_fister.pdf'}")
+        else:
+            print("\n[PERINGATAN] pdflatex.exe tidak ditemukan; lewati kompilasi PDF.")
+
+
+if __name__ == "__main__":
+    main()
